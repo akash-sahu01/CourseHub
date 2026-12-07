@@ -1,74 +1,125 @@
-/**
- * CourseHub — Video & Course Service
- * 
- * ============================================================================
- * ARCHITECTURAL NOTICE (PHASE 1, STEP 4)
- * ============================================================================
- * This service encapsulates the business logic for video course metadata.
- * In Phase 2, the data access methods will be migrated from the mock repository
- * to the Amazon DynamoDB Document Client (Single-Table Design: PK=COURSE#<id>, SK=METADATA).
- * ============================================================================
- */
 
 import {
-  queryMockVideos,
-  findMockVideoById,
-  insertMockVideo,
-} from '../data/mockVideos.js';
+  GetCommand,
+  PutCommand,
+  ScanCommand,
+} from '@aws-sdk/lib-dynamodb';
+
+import { dynamoDB, TABLE_NAME } from './dynamodb.service.js';
 
 export class VideoService {
-  /**
-   * List videos with optional category and keyword search filters
-   * @param {object} filters { category, search, status }
-   * @returns {Array<object>} list of matching videos
-   */
   static async listVideos(filters = {}) {
-    // In Phase 2: DynamoDB QueryCommand with GSI (e.g. GSI1PK = CATEGORY#<category>)
-    return queryMockVideos(filters);
+    // Read actual course records from DynamoDB.
+    const result = await dynamoDB.send(
+      new ScanCommand({
+        TableName: TABLE_NAME,
+      })
+    );
+
+    let videos = result.Items || [];
+
+    // Keep the existing search and category filters.
+    if (filters.category && filters.category !== 'All') {
+      videos = videos.filter(
+        (video) => video.category === filters.category
+      );
+    }
+
+    if (filters.search) {
+      const keyword = filters.search.toLowerCase();
+
+      videos = videos.filter((video) =>
+        [
+          video.title,
+          video.description,
+          video.instructor,
+          ...(video.tags || []),
+        ]
+          .filter(Boolean)
+          .some((value) => value.toLowerCase().includes(keyword))
+      );
+    }
+
+    if (filters.status) {
+      videos = videos.filter(
+        (video) => video.status === filters.status
+      );
+    }
+
+    return videos;
   }
 
-  /**
-   * Fetch a single video course by its unique ID
-   * @param {string} id Video course identifier
-   * @returns {object|null}
-   */
   static async getVideoById(id) {
-    // In Phase 2: DynamoDB GetItemCommand (PK: COURSE#<id>, SK: METADATA)
-    return findMockVideoById(id);
+    const result = await dynamoDB.send(
+      new GetCommand({
+        TableName: TABLE_NAME,
+        Key: { videoId: id },
+      })
+    );
+
+    return result.Item || null;
   }
 
-  /**
-   * Create a new mock video metadata record
-   * @param {object} payload { title, description, category, instructor, duration, status, tags }
-   * @param {object} creatorInfo Information about the authenticated creator
-   * @returns {object} created video record
-   */
   static async createVideo(payload, creatorInfo = {}) {
     const timestamp = new Date().toISOString();
-    const generatedId = `course-${Date.now().toString(36)}-${Math.random().toString(36).substring(2, 6)}`;
+
+    const generatedId = `course-${Date.now().toString(36)}-${Math.random()
+      .toString(36)
+      .substring(2, 7)}`;
 
     const newVideo = {
+      videoId: generatedId,
       id: generatedId,
+
       title: payload.title.trim(),
-      description: payload.description.trim(),
+      description: (payload.description || '').trim(),
       category: payload.category.trim(),
-      instructor: payload.instructor?.trim() || creatorInfo.name || 'Instructor',
-      instructorRole: payload.instructorRole?.trim() || 'Course Instructor',
+
+      instructor:
+        payload.instructor?.trim() ||
+        creatorInfo.name ||
+        'Instructor',
+
+      instructorRole:
+        payload.instructorRole?.trim() || 'Course Instructor',
+
       duration: payload.duration?.trim() || '0h 00m',
       lessonsCount: Number(payload.lessonsCount) || 1,
       level: payload.level?.trim() || 'Beginner',
-      rating: 5.0,
+
+      rating: 5,
       reviewsCount: 0,
       studentsCount: '0',
-      status: payload.status || 'draft', // 'draft' | 'transcoding' | 'ready'
-      tags: Array.isArray(payload.tags) ? payload.tags : [payload.category.trim()],
-      targetHlsManifest: `https://d111111abcdef8.cloudfront.net/out/v1/${generatedId}/master.m3u8`,
+
+      status: payload.status || 'draft',
+
+      tags: Array.isArray(payload.tags)
+        ? payload.tags
+        : [payload.category.trim()],
+
+      // S3 key of the uploaded source video.
+      // Example: uploads/unique-id-test.mp4
+      rawS3Key:
+        typeof payload.rawS3Key === 'string'
+          ? payload.rawS3Key.trim()
+          : '',
+
+      // Reserved for the processed HLS manifest URL/path.
+      targetHlsManifest: '',
+
       createdBy: creatorInfo.id || 'usr_dev_teacher',
       createdAt: timestamp,
       updatedAt: timestamp,
     };
 
-    // In Phase 2: DynamoDB PutItemCommand with ConditionExpression: attribute_not_exists(PK)
-    return insertMockVideo(newVideo);
+    await dynamoDB.send(
+      new PutCommand({
+        TableName: TABLE_NAME,
+        Item: newVideo,
+        ConditionExpression: 'attribute_not_exists(videoId)',
+      })
+    );
+
+    return newVideo;
   }
 }

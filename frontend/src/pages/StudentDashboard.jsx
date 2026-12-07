@@ -46,7 +46,7 @@ export default function StudentDashboard() {
         </header>
 
         {/* Prototype Notice */}
-        <div className="prototype-dashboard-banner">
+        {/* <div className="prototype-dashboard-banner">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#2563eb" strokeWidth="2">
             <circle cx="12" cy="12" r="10" />
             <line x1="12" y1="16" x2="12" y2="12" />
@@ -58,7 +58,7 @@ export default function StudentDashboard() {
               {' '}Students have full access to browse and watch all available video courses in the player. Upload and teacher management features are restricted to instructor accounts.
             </span>
           </div>
-        </div>
+        </div> */}
 
         {/* Learning Metrics */}
         <div className="stats-grid">

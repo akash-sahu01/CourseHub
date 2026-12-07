@@ -1,6 +1,10 @@
-import React, { useState, useRef } from 'react';
+
+import React, { useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { SAMPLE_CATEGORIES } from '../data/sampleCourses.js';
+
+const API_BASE_URL =
+  import.meta.env.VITE_API_BASE_URL || 'http://localhost:5001/api';
 
 const MAX_FILE_SIZE_MB = 500;
 const MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024;
@@ -16,40 +20,38 @@ export default function UploadPage() {
   const [fileError, setFileError] = useState('');
   const [fieldErrors, setFieldErrors] = useState({});
   const [isDragOver, setIsDragOver] = useState(false);
-  const [validationResult, setValidationResult] = useState(null);
-
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState('');
+  const [result, setResult] = useState(null);
   const fileInputRef = useRef(null);
 
-  const availableCategories = SAMPLE_CATEGORIES.filter((cat) => cat !== 'All Courses');
+  const categories = SAMPLE_CATEGORIES.filter(
+    (category) => category !== 'All Courses'
+  );
 
-  // Format bytes to readable string
   const formatFileSize = (bytes) => {
     if (bytes === 0) return '0 Bytes';
-    const k = 1024;
-    const sizes = ['Bytes', 'KB', 'MB', 'GB'];
-    const i = Math.floor(Math.log(bytes) / Math.log(k));
-    return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
+    const units = ['Bytes', 'KB', 'MB', 'GB'];
+    const index = Math.floor(Math.log(bytes) / Math.log(1024));
+    return `${(bytes / Math.pow(1024, index)).toFixed(2)} ${units[index]}`;
   };
 
-  // Validate video file
   const validateFile = (file) => {
     if (!file) {
       setFileError('Please select a video file.');
       return false;
     }
 
-    const isMp4ByName = file.name.toLowerCase().endsWith('.mp4');
-    const isMp4ByType = file.type === 'video/mp4';
-
-    if (!isMp4ByName && !isMp4ByType) {
-      setFileError('Invalid file format. Only MP4 videos (.mp4) are supported for cloud transcoding.');
+    if (
+      !file.name.toLowerCase().endsWith('.mp4') ||
+      (file.type && file.type !== 'video/mp4')
+    ) {
+      setFileError('Only MP4 video files are supported.');
       return false;
     }
 
     if (file.size > MAX_FILE_SIZE_BYTES) {
-      setFileError(
-        `File size (${formatFileSize(file.size)}) exceeds the maximum limit of ${MAX_FILE_SIZE_MB} MB.`
-      );
+      setFileError(`File must be smaller than ${MAX_FILE_SIZE_MB} MB.`);
       return false;
     }
 
@@ -57,90 +59,146 @@ export default function UploadPage() {
     return true;
   };
 
-  // Handle file selection
-  const handleFileChange = (e) => {
-    const file = e.target.files?.[0];
-    setValidationResult(null);
+  const chooseFile = (file) => {
+    setResult(null);
+    setSubmitError('');
     if (file) {
       setSelectedFile(file);
       validateFile(file);
     }
   };
 
-  // Handle Drag & Drop
-  const handleDragOver = (e) => {
-    e.preventDefault();
-    setIsDragOver(true);
+  const handleInputChange = (event) => {
+    const { name, value } = event.target;
+    setFormData((previous) => ({ ...previous, [name]: value }));
+    setFieldErrors((previous) => ({ ...previous, [name]: '' }));
+    setResult(null);
+    setSubmitError('');
   };
 
-  const handleDragLeave = () => {
-    setIsDragOver(false);
-  };
+  const handleSubmit = async (event) => {
+    event.preventDefault();
+    setSubmitError('');
+    setResult(null);
 
-  const handleDrop = (e) => {
-    e.preventDefault();
-    setIsDragOver(false);
-    setValidationResult(null);
-    const file = e.dataTransfer.files?.[0];
-    if (file) {
-      setSelectedFile(file);
-      validateFile(file);
-    }
-  };
-
-  // Handle Input Changes
-  const handleInputChange = (e) => {
-    const { name, value } = e.target;
-    setFormData((prev) => ({ ...prev, [name]: value }));
-    setValidationResult(null);
-
-    if (fieldErrors[name]) {
-      setFieldErrors((prev) => ({ ...prev, [name]: '' }));
-    }
-  };
-
-  // Form Submission
-  const handleSubmit = (e) => {
-    e.preventDefault();
     const errors = {};
 
-    if (!formData.title.trim()) {
-      errors.title = 'Course/video title is required.';
-    } else if (formData.title.trim().length < 5) {
-      errors.title = 'Title must be at least 5 characters.';
+    if (formData.title.trim().length < 5) {
+      errors.title = 'Enter a title with at least 5 characters.';
     }
 
-    if (!formData.description.trim()) {
-      errors.description = 'Course/video description is required.';
-    } else if (formData.description.trim().length < 15) {
-      errors.description = 'Description must be at least 15 characters.';
+    if (formData.description.trim().length < 15) {
+      errors.description = 'Enter a description with at least 15 characters.';
     }
 
     if (!formData.category) {
-      errors.category = 'Please select a valid category.';
+      errors.category = 'Please select a category.';
     }
 
-    const isFileValid = validateFile(selectedFile);
-    if (!isFileValid && !fileError) {
-      errors.file = 'A valid MP4 video file is required.';
+    const validFile = validateFile(selectedFile);
+
+    if (!validFile) {
+      errors.file = 'Please select a valid MP4 file.';
     }
 
     setFieldErrors(errors);
 
-    if (Object.keys(errors).length === 0 && isFileValid && selectedFile) {
-      // NOTE: Requirement 5: Do NOT pretend that a file has been uploaded or saved.
-      setValidationResult({
+    if (Object.keys(errors).length || !selectedFile || !validFile) {
+      return;
+    }
+
+    setIsSubmitting(true);
+
+    try {
+      // 1. Request a presigned S3 upload URL from the backend.
+      const urlResponse = await fetch(`${API_BASE_URL}/videos/upload-url`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'x-mock-role': 'Teacher',
+        },
+        body: JSON.stringify({
+          fileName: selectedFile.name,
+          contentType: 'video/mp4',
+        }),
+      });
+
+      const urlJson = await urlResponse.json();
+
+      if (!urlResponse.ok) {
+        throw new Error(
+          urlJson.message || 'Could not generate an S3 upload URL.'
+        );
+      }
+
+      const uploadUrl = urlJson.data?.uploadUrl ?? urlJson.uploadUrl;
+      const rawS3Key = urlJson.data?.key ?? urlJson.key;
+
+      if (!uploadUrl || !rawS3Key) {
+        throw new Error(
+          'The backend did not return the expected upload URL and S3 key.'
+        );
+      }
+
+      // 2. Upload the file directly to the private S3 bucket.
+      const uploadResponse = await fetch(uploadUrl, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'video/mp4' },
+        body: selectedFile,
+      });
+
+      if (!uploadResponse.ok) {
+        throw new Error(
+          `S3 upload failed (${uploadResponse.status}). Check S3 CORS and IAM permissions.`
+        );
+      }
+
+      // 3. Save course metadata and the S3 key through the backend.
+      const metadataResponse = await fetch(`${API_BASE_URL}/videos`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'x-mock-role': 'Teacher',
+        },
+        body: JSON.stringify({
+          title: formData.title.trim(),
+          description: formData.description.trim(),
+          category: formData.category,
+          rawS3Key,
+        }),
+      });
+
+      const metadataJson = await metadataResponse.json();
+
+      if (!metadataResponse.ok) {
+        throw new Error(
+          metadataJson.message ||
+            'The video reached S3, but saving course metadata failed. Check the backend before retrying.'
+        );
+      }
+
+      const savedVideo = metadataJson.data?.video ?? metadataJson.data ?? {};
+
+      setResult({
         title: formData.title.trim(),
-        description: formData.description.trim(),
         category: formData.category,
         fileName: selectedFile.name,
-        fileSizeFormatted: formatFileSize(selectedFile.size),
-        validatedAt: new Date().toLocaleTimeString(),
+        fileSize: formatFileSize(selectedFile.size),
+        rawS3Key,
+        videoId: savedVideo.videoId || savedVideo.id || '',
       });
+    } catch (error) {
+      setSubmitError(
+        error.message || 'Upload failed. Check that the backend is running.'
+      );
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
-  const handleReset = () => {
+  const resetForm = () => {
     setFormData({
       title: '',
       description: '',
@@ -149,7 +207,9 @@ export default function UploadPage() {
     setSelectedFile(null);
     setFileError('');
     setFieldErrors({});
-    setValidationResult(null);
+    setSubmitError('');
+    setResult(null);
+
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
     }
@@ -157,48 +217,39 @@ export default function UploadPage() {
 
   return (
     <div className="upload-page-wrapper">
-      {/* Breadcrumb Navigation */}
       <div className="page-breadcrumb">
         <Link to="/" className="breadcrumb-link">Home</Link>
-        <span className="breadcrumb-separator">&rsaquo;</span>
+        <span className="breadcrumb-separator"> › </span>
         <span className="breadcrumb-current">Upload Course Video</span>
       </div>
 
       <div className="upload-page-content">
-        {/* Page Header */}
         <header className="page-header">
           <div className="header-badge-row">
             <span className="badge badge-primary">Course Ingestion Portal</span>
-            <span className="badge badge-neutral">Phase 1 UI Form</span>
+            <span className="badge badge-neutral">AWS S3 Upload</span>
           </div>
           <h1 className="page-title">Upload Video Material</h1>
           <p className="page-subtitle">
-            Prepare video course modules for transcoding and delivery across the CourseHub platform.
+            Upload course videos to private S3 storage and save course
+            information through the CourseHub backend.
           </p>
         </header>
 
-        {/* AWS Status Callout Notice (Requirement 4 & 5) */}
-        <div className="aws-notice-card" role="region" aria-label="AWS integration notice">
-          <div className="notice-icon-circle">
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-              <path d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
-            </svg>
-          </div>
+        {/* <div className="aws-notice-card">
           <div className="notice-content">
-            <h4 className="notice-heading">Notice: AWS S3 Video Ingestion Not Connected</h4>
+            <h4 className="notice-heading">AWS Upload Pipeline</h4>
             <p className="notice-text">
-              Real-time video upload to <strong>Amazon S3</strong> and automated transcoding via <strong>AWS Elemental MediaConvert</strong> are scheduled for Phase 2. 
-              Submitting this form executes client-side validation only. <strong>No video file will be transmitted, uploaded, or saved to cloud storage.</strong>
+              The backend generates a temporary presigned URL. Your browser
+              uploads the MP4 directly to S3, then asks the backend to save
+              course metadata. MediaConvert transcoding is not enabled.
             </p>
           </div>
-        </div>
+        </div> */}
 
-        {/* Form & Sidebar Grid */}
         <div className="upload-grid-layout">
-          {/* Main Upload Form */}
           <div className="form-card">
             <form onSubmit={handleSubmit} noValidate>
-              {/* Title Field */}
               <div className="form-group">
                 <label htmlFor="course-title" className="form-label">
                   Video / Course Title <span className="required-star">*</span>
@@ -208,14 +259,16 @@ export default function UploadPage() {
                   name="title"
                   type="text"
                   className={`form-input ${fieldErrors.title ? 'input-error' : ''}`}
-                  placeholder="e.g. Master DynamoDB Single-Table Design with Node.js"
+                  placeholder="e.g. Introduction to AWS"
                   value={formData.title}
                   onChange={handleInputChange}
+                  required
                 />
-                {fieldErrors.title && <span className="field-error-msg">{fieldErrors.title}</span>}
+                {fieldErrors.title && (
+                  <span className="field-error-msg">{fieldErrors.title}</span>
+                )}
               </div>
 
-              {/* Category Field */}
               <div className="form-group">
                 <label htmlFor="course-category" className="form-label">
                   Category / Domain <span className="required-star">*</span>
@@ -226,195 +279,207 @@ export default function UploadPage() {
                   className={`form-select ${fieldErrors.category ? 'input-error' : ''}`}
                   value={formData.category}
                   onChange={handleInputChange}
+                  required
                 >
-                  {availableCategories.map((cat) => (
-                    <option key={cat} value={cat}>
-                      {cat}
+                  {categories.map((category) => (
+                    <option key={category} value={category}>
+                      {category}
                     </option>
                   ))}
                 </select>
-                {fieldErrors.category && <span className="field-error-msg">{fieldErrors.category}</span>}
+                {fieldErrors.category && (
+                  <span className="field-error-msg">{fieldErrors.category}</span>
+                )}
               </div>
 
-              {/* Description Field */}
               <div className="form-group">
                 <label htmlFor="course-desc" className="form-label">
-                  Course Description & Learning Outcomes <span className="required-star">*</span>
+                  Course Description & Learning Outcomes{' '}
+                  <span className="required-star">*</span>
                 </label>
                 <textarea
                   id="course-desc"
                   name="description"
                   rows={4}
                   className={`form-textarea ${fieldErrors.description ? 'input-error' : ''}`}
-                  placeholder="Provide an overview of the concepts covered, target audience, and prerequisite knowledge..."
+                  placeholder="Describe the course and what students will learn..."
                   value={formData.description}
                   onChange={handleInputChange}
-                ></textarea>
-                {fieldErrors.description && <span className="field-error-msg">{fieldErrors.description}</span>}
+                  required
+                />
+                {fieldErrors.description && (
+                  <span className="field-error-msg">
+                    {fieldErrors.description}
+                  </span>
+                )}
               </div>
 
-              {/* Video File Upload Dropzone (Requirements 2 & 3) */}
               <div className="form-group">
                 <label className="form-label">
                   Video File (MP4 Only) <span className="required-star">*</span>
                 </label>
+
                 <div
                   className={`file-dropzone ${isDragOver ? 'drag-over' : ''} ${fileError ? 'dropzone-error' : ''}`}
-                  onDragOver={handleDragOver}
-                  onDragLeave={handleDragLeave}
-                  onDrop={handleDrop}
+                  onDragOver={(event) => {
+                    event.preventDefault();
+                    setIsDragOver(true);
+                  }}
+                  onDragLeave={() => setIsDragOver(false)}
+                  onDrop={(event) => {
+                    event.preventDefault();
+                    setIsDragOver(false);
+                    chooseFile(event.dataTransfer.files?.[0]);
+                  }}
                   onClick={() => fileInputRef.current?.click()}
                   role="button"
                   tabIndex={0}
-                  aria-label="Upload video file"
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' || event.key === ' ') {
+                      event.preventDefault();
+                      fileInputRef.current?.click();
+                    }
+                  }}
                 >
                   <input
                     ref={fileInputRef}
                     type="file"
                     accept=".mp4,video/mp4"
                     className="hidden-file-input"
-                    onChange={handleFileChange}
+                    onChange={(event) => chooseFile(event.target.files?.[0])}
+                    onClick={(event) => event.stopPropagation()}
                   />
-
-                  <div className="dropzone-icon">
-                    <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                      <polygon points="23 7 16 12 23 17 23 7" />
-                      <rect x="1" y="5" width="15" height="14" rx="2" ry="2" />
-                    </svg>
-                  </div>
-
+                  <div className="dropzone-icon">▶</div>
                   <p className="dropzone-prompt">
-                    <strong>Click to browse</strong> or drag and drop your video file here
+                    <strong>Click to browse</strong> or drag and drop your video
                   </p>
                   <p className="dropzone-limits">
-                    Format: <strong>MP4 (.mp4) only</strong> &bull; Size limit: <strong>{MAX_FILE_SIZE_MB} MB</strong>
+                    MP4 only · Maximum {MAX_FILE_SIZE_MB} MB
                   </p>
                 </div>
 
-                {fileError && <span className="field-error-msg">{fileError}</span>}
+                {fileError && (
+                  <span className="field-error-msg">{fileError}</span>
+                )}
 
-                {/* Selected File Details Box */}
                 {selectedFile && !fileError && (
                   <div className="selected-file-card">
                     <div className="file-info-col">
-                      <div className="file-icon-box">
-                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-                          <polyline points="14 2 14 8 20 8" />
-                          <line x1="16" y1="13" x2="8" y2="13" />
-                          <line x1="16" y1="17" x2="8" y2="17" />
-                        </svg>
-                      </div>
                       <div className="file-text-details">
                         <strong className="file-name">{selectedFile.name}</strong>
                         <span className="file-meta">
-                          {formatFileSize(selectedFile.size)} &bull; MP4 Video &bull; Validated for Ingest
+                          {formatFileSize(selectedFile.size)} · MP4 · Ready to upload
                         </span>
                       </div>
                     </div>
                     <button
                       type="button"
                       className="file-remove-btn"
-                      onClick={(e) => {
-                        e.stopPropagation();
+                      onClick={() => {
                         setSelectedFile(null);
                         setFileError('');
-                        if (fileInputRef.current) fileInputRef.current.value = '';
+                        if (fileInputRef.current) {
+                          fileInputRef.current.value = '';
+                        }
                       }}
                       title="Remove file"
                     >
-                      &times;
+                      ×
                     </button>
                   </div>
                 )}
               </div>
 
-              {/* Form Buttons */}
+              {submitError && (
+                <p className="field-error-msg" role="alert">
+                  {submitError}
+                </p>
+              )}
+
               <div className="form-action-row">
-                <button type="submit" className="btn-primary-action">
-                  Validate & Check Form
+                <button
+                  type="submit"
+                  className="btn-primary-action"
+                  disabled={isSubmitting}
+                >
+                  {isSubmitting ? 'Uploading and saving...' : 'Upload Video & Save Course'}
                 </button>
-                <button type="button" className="btn-secondary" onClick={handleReset}>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={resetForm}
+                  disabled={isSubmitting}
+                >
                   Reset
                 </button>
               </div>
             </form>
           </div>
 
-          {/* Sidebar Architecture Context */}
           <aside className="upload-sidebar">
-            {/* Validation Outcome Box (Requirement 5) */}
-            {validationResult ? (
-              <div className="validation-result-card" role="region" aria-label="Validation result">
+            {result ? (
+              <div className="validation-result-card" role="status">
                 <div className="result-header">
-                  <span className="result-status-dot"></span>
-                  <h3 className="result-title">Client-Side Validation Passed</h3>
+                  <span className="result-status-dot" />
+                  <h3 className="result-title">Upload Successful</h3>
                 </div>
                 <p className="result-desc">
-                  All required fields and file requirements (MP4 format under {MAX_FILE_SIZE_MB} MB) were verified successfully.
+                  S3 accepted the video and the backend saved the course metadata.
                 </p>
-
                 <div className="result-summary-box">
                   <div className="summary-row">
-                    <span>Title:</span>
-                    <strong>{validationResult.title}</strong>
+                    <span>Title:</span><strong>{result.title}</strong>
                   </div>
                   <div className="summary-row">
-                    <span>Category:</span>
-                    <strong>{validationResult.category}</strong>
+                    <span>Category:</span><strong>{result.category}</strong>
                   </div>
                   <div className="summary-row">
-                    <span>File:</span>
-                    <strong>{validationResult.fileName} ({validationResult.fileSizeFormatted})</strong>
+                    <span>File:</span><strong>{result.fileName}</strong>
                   </div>
                   <div className="summary-row">
-                    <span>Checked At:</span>
-                    <strong>{validationResult.validatedAt}</strong>
+                    <span>Size:</span><strong>{result.fileSize}</strong>
                   </div>
+                  <div className="summary-row">
+                    <span>S3 key:</span><strong>{result.rawS3Key}</strong>
+                  </div>
+                  {result.videoId && (
+                    <div className="summary-row">
+                      <span>Course ID:</span><strong>{result.videoId}</strong>
+                    </div>
+                  )}
                 </div>
-
-                <div className="prototype-disclaimer-box">
-                  <strong>Prototype Status Notice:</strong>
-                  <p>
-                    In accordance with project requirements, no video has been uploaded or stored. AWS S3 presigned URL generation and DynamoDB storage will be enabled in Phase 2.
-                  </p>
-                </div>
-
-                <button type="button" className="btn-secondary full-width" onClick={handleReset}>
-                  Upload Another File Preview
+                <button
+                  type="button"
+                  className="btn-secondary full-width"
+                  onClick={resetForm}
+                >
+                  Upload Another Video
                 </button>
               </div>
             ) : (
               <div className="roadmap-card">
-                <h3 className="roadmap-title">Target AWS VOD Pipeline</h3>
-                <p className="roadmap-subtitle">How uploads will work in Phase 2:</p>
+                <h3 className="roadmap-title">Upload Pipeline</h3>
+                <p className="roadmap-subtitle">What happens when you submit:</p>
                 <ul className="pipeline-steps-list">
                   <li>
                     <span className="step-num">1</span>
                     <div>
                       <strong>Presigned S3 URL</strong>
-                      <p>Backend generates temporary secure upload credentials.</p>
+                      <p>Backend creates a temporary upload URL.</p>
                     </div>
                   </li>
                   <li>
                     <span className="step-num">2</span>
                     <div>
-                      <strong>Direct S3 Ingest</strong>
-                      <p>Browser streams raw MP4 directly to the raw video S3 bucket.</p>
+                      <strong>Direct S3 Upload</strong>
+                      <p>The browser sends the MP4 to private S3 storage.</p>
                     </div>
                   </li>
                   <li>
                     <span className="step-num">3</span>
                     <div>
-                      <strong>MediaConvert Transcode</strong>
-                      <p>AWS Elemental MediaConvert produces multi-bitrate HLS streams.</p>
-                    </div>
-                  </li>
-                  <li>
-                    <span className="step-num">4</span>
-                    <div>
-                      <strong>DynamoDB Indexing</strong>
-                      <p>Course item metadata and streaming manifest saved to DynamoDB.</p>
+                      <strong>DynamoDB Metadata</strong>
+                      <p>The backend saves the course and S3 object key.</p>
                     </div>
                   </li>
                 </ul>

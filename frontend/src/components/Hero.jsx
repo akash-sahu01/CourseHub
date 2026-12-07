@@ -6,17 +6,17 @@ export default function Hero({ searchQuery, onSearchChange, onSearchClear, total
       <div className="hero-inner">
         {/* Top Badges */}
         <div className="hero-badge-group">
-          <span className="badge badge-primary">MCA Cloud Computing Project</span>
+          <span className="badge badge-primary">Learning Festival</span>
           <span className="badge badge-neutral">VOD Architecture</span>
         </div>
 
         {/* Main Headline */}
         <h1 className="hero-heading">
-          Master Modern Tech with <span className="highlight-text">Video-on-Demand</span> Learning
+          Master Modern Tech with <span className="highlight-text">Skill-Driven</span> Learning
         </h1>
 
         <p className="hero-description">
-          CourseHub delivers high-definition, modular video courses in Cloud Architecture, Full-Stack Programming, and Data Science. Designed for scalable cloud streaming with AWS DynamoDB, S3, and MediaConvert.
+          Explore high-quality online courses in Web Development, Cloud Computing, Data Science, and Programming. Learn at your own pace with expert-led lessons designed to build practical skills and prepare you for a successful future.
         </p>
 
         {/* Search Bar Container */}

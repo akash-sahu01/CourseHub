@@ -3,7 +3,10 @@
  * 
  * Handles HTTP requests for video and course metadata operations.
  */
-
+import {
+  createVideoUploadUrl,
+  createVideoPlaybackUrl,
+} from '../services/s3.services.js';
 import { VideoService } from '../services/video.service.js';
 
 export class VideoController {
@@ -59,19 +62,94 @@ export class VideoController {
    * POST /api/videos
    * Requires Teacher role authentication
    */
+
   static async createVideo(req, res, next) {
     try {
-      const payload = req.body;
-      const creatorInfo = req.user || { name: 'Instructor', role: 'Teacher' };
+      const payload = req.body || {};
+      const creatorInfo = req.user || {
+        name: 'Instructor',
+        role: 'Teacher',
+      };
 
-      const createdVideo = await VideoService.createVideo(payload, creatorInfo);
+      // Pass the uploaded video's S3 key to the service.
+      const createdVideo = await VideoService.createVideo(
+        {
+          ...payload,
+          rawS3Key:
+            typeof payload.rawS3Key === 'string'
+              ? payload.rawS3Key.trim()
+              : '',
+        },
+        creatorInfo
+      );
 
-      res.status(201).json({
+      return res.status(201).json({
         success: true,
-        message: 'Video metadata created successfully (Mock Development Mode)',
-        architectureNotice:
-          'Phase 1 Prototype: Record saved to in-memory mock repository. Phase 2 will write to Amazon DynamoDB and issue S3 upload presigned URLs.',
+        message: 'Video metadata saved to DynamoDB successfully',
         data: createdVideo,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+
+  static async getUploadUrl(req, res, next) {
+    try {
+      const { fileName, contentType } = req.body || {};
+
+      if (
+        typeof fileName !== 'string' ||
+        !fileName.trim() ||
+        typeof contentType !== 'string'
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: 'fileName and contentType are required.',
+        });
+      }
+
+      const result = await createVideoUploadUrl({
+        fileName: fileName.trim(),
+        contentType,
+      });
+
+      return res.status(200).json({
+        success: true,
+        data: result,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async getPlaybackUrl(req, res, next) {
+    try {
+      const { id } = req.params;
+
+      const video = await VideoService.getVideoById(id);
+
+      if (!video) {
+        return res.status(404).json({
+          success: false,
+          message: 'Video or course not found.',
+        });
+      }
+
+      if (!video.rawS3Key) {
+        return res.status(404).json({
+          success: false,
+          message: 'No uploaded source video is linked to this course.',
+        });
+      }
+
+      const result = await createVideoPlaybackUrl({
+        key: video.rawS3Key,
+      });
+
+      return res.status(200).json({
+        success: true,
+        data: result,
       });
     } catch (err) {
       next(err);

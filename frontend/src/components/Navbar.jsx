@@ -58,9 +58,9 @@ export default function Navbar() {
           </div>
           <div className="brand-text-group">
             <span className="brand-title">Course<span className="brand-title-accent">Hub</span></span>
-            <span className="brand-sub">Cloud VOD</span>
+            {/* <span className="brand-sub">Cloud VOD</span> */}
           </div>
-          <span className="prototype-pill">Prototype Mode</span>
+          {/* <span className="prototype-pill">Prototype Mode</span> */}
         </div>
 
         {/* Desktop Navigation */}

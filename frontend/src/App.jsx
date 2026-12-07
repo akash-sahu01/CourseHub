@@ -22,7 +22,7 @@ export default function App() {
       <BrowserRouter>
         <div className="coursehub-app">
           {/* Informational Notification Banner */}
-          {showNoticeBanner && (
+          {/* {showNoticeBanner && (
             <aside className="prototype-notification-bar" aria-label="Prototype environment notice">
               <div className="banner-content">
                 <span className="banner-badge">MCA Project Prototype</span>
@@ -39,7 +39,7 @@ export default function App() {
                 &times;
               </button>
             </aside>
-          )}
+          )} */}
 
           {/* Dynamic Role-Aware Top Navigation */}
           <Navbar />

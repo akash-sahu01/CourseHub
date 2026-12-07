@@ -1,259 +1,505 @@
-import React, { useMemo } from 'react';
-import { useParams, Link, useNavigate } from 'react-router-dom';
-import { SAMPLE_COURSES } from '../data/sampleCourses.js';
+import React, { useEffect, useRef, useState } from 'react';
+import { Link, useParams } from 'react-router-dom';
+import Hls from 'hls.js';
+
+import {
+  fetchVideoById,
+  fetchVideoPlaybackUrl,
+} from '../services/videoApi.js';
+
+
+
+// const HLS_DEMO_URL = '/hls-multi/master.m3u8';
+const HLS_DEMO_URL = '/hls-final-lecture/master.m3u8';
 
 export default function PlayerPage() {
   const { courseId } = useParams();
-  const navigate = useNavigate();
 
-  // Find course matching URL parameter (or default to first course if requested or null)
-  const currentCourse = useMemo(() => {
-    if (!courseId) return null;
-    return SAMPLE_COURSES.find((c) => c.id === courseId) || null;
+  const videoRef = useRef(null);
+  const hlsRef = useRef(null);
+
+  const [course, setCourse] = useState(null);
+  const [playbackUrl, setPlaybackUrl] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [useHlsDemo, setUseHlsDemo] = useState(false);
+
+  const [hlsLevels, setHlsLevels] = useState([]);
+  const [selectedQuality, setSelectedQuality] = useState(-1);
+
+  // Load course information and the existing S3 playback URL.
+  useEffect(() => {
+    let cancelled = false;
+
+    async function loadVideo() {
+      setLoading(true);
+      setError('');
+      setCourse(null);
+      setPlaybackUrl('');
+      setUseHlsDemo(false);
+      setHlsLevels([]);
+      setSelectedQuality(-1);
+
+      try {
+        const video = await fetchVideoById(courseId);
+
+        if (!video) {
+          throw new Error('Course not found.');
+        }
+
+        if (cancelled) return;
+
+        setCourse(video);
+
+        // Support common API field names for the uploaded S3 object.
+        const rawS3Key =
+          video.__rawS3Key__ ||
+          video.rawS3Key ||
+          video.rawS3Key ||
+          video.s3Key ||
+          video.videoKey ||
+          video.fileKey;
+
+        if (!rawS3Key) {
+          setError('No uploaded MP4 is linked to this course yet.');
+          return;
+        }
+
+        const videoId =
+          video.__videoId ||
+          video.videoId ||
+          video.__id ||
+          video.id ||
+          courseId;
+
+        const url = await fetchVideoPlaybackUrl(videoId);
+
+        if (cancelled) return;
+
+        if (!url || typeof url !== 'string') {
+          throw new Error('The server did not return a valid MP4 playback URL.');
+        }
+
+        setPlaybackUrl(url);
+      } catch (err) {
+        if (!cancelled) {
+          setError(err?.message || 'Unable to load this video.');
+        }
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    }
+
+    if (courseId) {
+      loadVideo();
+    } else {
+      setLoading(false);
+      setError('No course was selected.');
+    }
+
+    return () => {
+      cancelled = true;
+    };
   }, [courseId]);
 
-  // Related courses in the same category (or other sample courses)
-  const relatedCourses = useMemo(() => {
-    if (!currentCourse) return SAMPLE_COURSES.slice(0, 4);
-    return SAMPLE_COURSES.filter((c) => c.id !== currentCourse.id).slice(0, 4);
-  }, [currentCourse]);
+  // Switch cleanly between the S3 MP4 and local HLS demo.
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
 
-  // Mock syllabus modules
-  const syllabusLessons = useMemo(() => {
-    if (!currentCourse) return [];
-    return [
-      { id: 1, title: 'Module 1: Architecture Overview & Prerequisites', duration: '18m 40s', active: true },
-      { id: 2, title: 'Module 2: Cloud Ingestion & Storage Fundamentals', duration: '24m 15s', active: false },
-      { id: 3, title: 'Module 3: Serverless Triggers & Processing Logic', duration: '32m 00s', active: false },
-      { id: 4, title: 'Module 4: Security, Policies, & Delivery Optimization', duration: '21m 50s', active: false },
-      { id: 5, title: 'Module 5: End-to-End Testing & Performance Monitoring', duration: '28m 10s', active: false },
-    ];
-  }, [currentCourse]);
+    let activeHls = null;
+    let cancelled = false;
+
+    setError('');
+    setHlsLevels([]);
+    setSelectedQuality(-1);
+
+    // Destroy the previous HLS instance before changing source.
+    if (hlsRef.current) {
+      hlsRef.current.destroy();
+      hlsRef.current = null;
+    }
+
+    video.pause();
+    video.removeAttribute('src');
+    video.load();
+
+    const onVideoError = () => {
+      if (cancelled) return;
+
+      const mediaError = video.error;
+
+      if (mediaError) {
+        setError(
+          `Video playback failed (media error ${mediaError.code}). Check the playback URL and video format.`
+        );
+      }
+    };
+
+    video.addEventListener('error', onVideoError);
+
+    async function startPlayback() {
+      if (useHlsDemo) {
+        if (Hls.isSupported()) {
+          const hls = new Hls({
+            enableWorker: true,
+            capLevelToPlayerSize: false,
+          });
+
+          activeHls = hls;
+          hlsRef.current = hls;
+
+          hls.on(Hls.Events.MANIFEST_PARSED, () => {
+            if (cancelled) return;
+
+            const levels = hls.levels
+              .map((level, index) => ({
+                index,
+                height: level.height,
+                width: level.width,
+                bitrate: level.bitrate,
+              }))
+              .sort((a, b) => a.height - b.height);
+
+            setHlsLevels(levels);
+            setSelectedQuality(-1);
+            hls.currentLevel = -1;
+          });
+
+          hls.on(Hls.Events.ERROR, (_event, data) => {
+            if (cancelled || !data.fatal) return;
+
+            setError(
+              'HLS playback failed. Check that master.m3u8 and all quality playlists and segments exist.'
+            );
+
+            hls.destroy();
+
+            if (hlsRef.current === hls) {
+              hlsRef.current = null;
+            }
+          });
+
+          hls.loadSource(HLS_DEMO_URL);
+          hls.attachMedia(video);
+          return;
+        }
+
+        // Safari supports native HLS in compatible versions.
+        if (video.canPlayType('application/vnd.apple.mpegurl')) {
+          video.src = HLS_DEMO_URL;
+          video.load();
+          return;
+        }
+
+        setError('This browser does not support HLS playback.');
+        return;
+      }
+
+      // Restore the actual course MP4 when switching back.
+      if (!playbackUrl) {
+        setError('No valid S3 MP4 playback URL is available for this course.');
+        return;
+      }
+
+      video.src = playbackUrl;
+      video.load();
+    }
+
+    startPlayback();
+
+    return () => {
+      cancelled = true;
+      video.removeEventListener('error', onVideoError);
+
+      if (activeHls) {
+        activeHls.destroy();
+      }
+
+      if (hlsRef.current === activeHls) {
+        hlsRef.current = null;
+      }
+
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+    };
+  }, [playbackUrl, useHlsDemo]);
+
+  // Change HLS quality. -1 means automatic quality selection.
+  const handleQualityChange = (event) => {
+    const level = Number(event.target.value);
+
+    setSelectedQuality(level);
+
+    if (hlsRef.current) {
+      hlsRef.current.currentLevel = level;
+    }
+  };
+
+  if (loading) {
+    return (
+      <main className="player-page-wrapper">
+        <p role="status">Loading course and video...</p>
+      </main>
+    );
+  }
+
+  if (!course && error) {
+    return (
+      <main className="player-page-wrapper">
+        <div className="page-breadcrumb">
+          <Link to="/" className="breadcrumb-link">
+            Home
+          </Link>
+          <span className="breadcrumb-separator"> › </span>
+          <span className="breadcrumb-current">Video Player</span>
+        </div>
+
+        <section
+          className="video-player-frame"
+          style={{ padding: 24 }}
+        >
+          <h2>Video unavailable</h2>
+          <p role="alert">{error}</p>
+          <Link to="/" className="btn-primary-action">
+            Browse Courses
+          </Link>
+        </section>
+      </main>
+    );
+  }
 
   return (
-    <div className="player-page-wrapper">
-      {/* Breadcrumb Navigation */}
+    <main className="player-page-wrapper">
       <div className="page-breadcrumb">
-        <Link to="/" className="breadcrumb-link">Home</Link>
-        <span className="breadcrumb-separator">&rsaquo;</span>
-        <Link to="/" className="breadcrumb-link">Courses</Link>
-        <span className="breadcrumb-separator">&rsaquo;</span>
+        <Link to="/" className="breadcrumb-link">
+          Home
+        </Link>
+
+        <span className="breadcrumb-separator"> › </span>
+
+        <Link to="/" className="breadcrumb-link">
+          Courses
+        </Link>
+
+        <span className="breadcrumb-separator"> › </span>
+
         <span className="breadcrumb-current">
-          {currentCourse ? currentCourse.title : 'Video Player'}
+          {course?.title || 'Video Player'}
         </span>
       </div>
 
       <div className="player-page-content">
-        {/* If no course is selected or courseId is invalid */}
-        {!currentCourse ? (
-          <div className="no-course-selected-wrapper">
-            {/* Player Container with empty message (Requirement 6) */}
-            <div className="video-player-frame empty-player-frame">
-              <div className="player-overlay-message">
-                <div className="player-warning-icon">
-                  <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
-                    <circle cx="12" cy="12" r="10" />
-                    <line x1="12" y1="8" x2="12" y2="12" />
-                    <line x1="12" y1="16" x2="12.01" y2="16" />
-                  </svg>
-                </div>
-                <h2 className="player-empty-heading">No Playable Video Available</h2>
-                <p className="player-empty-sub">
-                  No video or course has been selected. Please choose a course from the catalog below to inspect the video player preview and syllabus.
-                </p>
-                <Link to="/" className="btn-primary-action">
-                  Browse Full Course Catalog
-                </Link>
-              </div>
+        <div className="player-layout-grid">
+          <section className="player-main-column">
+            <div className="video-player-frame">
+              <video
+                ref={videoRef}
+                controls
+                playsInline
+                preload="metadata"
+                style={{
+                  display: 'block',
+                  width: '100%',
+                  maxHeight: '70vh',
+                  backgroundColor: '#000',
+                  borderRadius: 8,
+                }}
+              >
+                Your browser does not support HTML video playback.
+              </video>
             </div>
 
-            {/* Quick Picker for Sample Courses */}
-            <div className="select-sample-section">
-              <h3 className="section-title">Select a Course to Preview</h3>
-              <p className="filter-subtitle">Choose from the client-side sample dataset to view player layout:</p>
-              <div className="sample-courses-quickgrid">
-                {SAMPLE_COURSES.map((course) => (
-                  <div
-                    key={course.id}
-                    className="quick-course-card"
-                    onClick={() => navigate(`/player/${course.id}`)}
-                    role="button"
-                    tabIndex={0}
+            {error && (
+              <p
+                role="alert"
+                style={{ color: '#b91c1c', marginTop: 12 }}
+              >
+                {error}
+              </p>
+            )}
+
+            <div
+              style={{
+                marginTop: 12,
+                marginBottom: 16,
+              }}
+            >
+              <button
+                type="button"
+                className="btn-primary-action"
+                onClick={() => {
+                  setError('');
+                  setUseHlsDemo((current) => !current);
+                }}
+              >
+                {useHlsDemo
+                  ? 'Switch back to course MP4'
+                  : 'Test HLS streaming'}
+              </button>
+
+              {useHlsDemo && hlsLevels.length > 0 && (
+                <label
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    marginLeft: 12,
+                    marginTop: 8,
+                  }}
+                >
+                  <span>Video quality:</span>
+
+                  <select
+                    value={selectedQuality}
+                    onChange={handleQualityChange}
+                    aria-label="Select video quality"
+                    style={{
+                      padding: '8px 10px',
+                      borderRadius: 6,
+                      border: '1px solid #cbd5e1',
+                      backgroundColor: '#fff',
+                      color: '#111827',
+                    }}
                   >
-                    <span className="quick-badge">{course.category}</span>
-                    <h4 className="quick-title">{course.title}</h4>
-                    <span className="quick-meta">{course.duration} &bull; {course.instructor}</span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          </div>
-        ) : (
-          /* Active Course Player View */
-          <div className="player-layout-grid">
-            {/* Left Column: Player & Course Info */}
-            <div className="player-main-column">
-              {/* Video Player Area with clear notice (Requirement 6 & 9) */}
-              <div className="video-player-frame">
-                {/* Simulated Top Bar */}
-                <div className="player-top-bar">
-                  <span className="player-course-label">
-                    CourseHub VOD &bull; {currentCourse.title}
-                  </span>
-                  <span className="player-status-badge">Phase 1 Preview</span>
-                </div>
+                    <option value={-1}>Auto</option>
 
-                {/* Main Video Screen with prominent unavailable stream message */}
-                <div className="player-screen-center">
-                  <div className="player-alert-box">
-                    <div className="player-stream-icon">
-                      <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
-                        <polygon points="23 7 16 12 23 17 23 7" />
-                        <rect x="1" y="5" width="15" height="14" rx="2" ry="2" />
-                      </svg>
-                    </div>
-                    <h3 className="stream-unavailable-title">No Playable Video Stream Available</h3>
-                    <p className="stream-unavailable-desc">
-                      Real-time HLS video streaming via <strong>AWS CloudFront CDN</strong> and automated transcoding with <strong>AWS Elemental MediaConvert</strong> are planned for Phase 3.
-                    </p>
-                    <div className="stream-notice-tag">
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                        <circle cx="12" cy="12" r="10" />
-                        <line x1="12" y1="16" x2="12" y2="12" />
-                        <line x1="12" y1="8" x2="12.01" y2="8" />
-                      </svg>
-                      <span>No AWS resources or live video streams are connected at this phase.</span>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Mock Player Control Bar */}
-                <div className="player-controls-bar">
-                  <button type="button" className="ctrl-btn" disabled title="Streaming disabled in Phase 1">
-                    <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
-                      <path d="M8 5v14l11-7z" />
-                    </svg>
-                  </button>
-
-                  <div className="ctrl-timeline-bar">
-                    <div className="ctrl-progress-fill" style={{ width: '0%' }}></div>
-                  </div>
-
-                  <span className="ctrl-timestamp">00:00 / {currentCourse.duration}</span>
-
-                  <span className="ctrl-resolution-badge" title="Target HLS Output">
-                    HLS (Phase 3)
-                  </span>
-
-                  <button type="button" className="ctrl-btn" disabled title="Volume">
-                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                      <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
-                      <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
-                    </svg>
-                  </button>
-                </div>
-              </div>
-
-              {/* Course Title & Metadata Under Player */}
-              <div className="player-course-details">
-                <div className="player-meta-badges">
-                  <span className="category-badge">{currentCourse.category}</span>
-                  <span className="badge badge-neutral">{currentCourse.level}</span>
-                  <span className="badge badge-neutral">{currentCourse.duration}</span>
-                  <div className="rating-pill">
-                    <svg width="13" height="13" viewBox="0 0 24 24" fill="#f59e0b" stroke="#f59e0b">
-                      <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
-                    </svg>
-                    <strong>{currentCourse.rating.toFixed(1)}</strong> ({currentCourse.reviewsCount} reviews)
-                  </div>
-                </div>
-
-                <h1 className="player-course-title">{currentCourse.title}</h1>
-
-                {/* Instructor Card */}
-                <div className="player-instructor-card">
-                  <div className="instructor-avatar large-avatar">
-                    {currentCourse.instructor.split(' ').map((n) => n[0]).slice(0, 2).join('')}
-                  </div>
-                  <div>
-                    <strong className="instructor-title-name">{currentCourse.instructor}</strong>
-                    <p className="instructor-subtitle">{currentCourse.instructorRole} &bull; {currentCourse.studentsCount} Students Enrolled</p>
-                  </div>
-                </div>
-
-                {/* Course Overview */}
-                <div className="course-overview-section">
-                  <h3 className="section-title">Course Overview</h3>
-                  <p className="overview-text">{currentCourse.description}</p>
-                </div>
-
-                {/* Topics Covered */}
-                <div className="course-topics-section">
-                  <h4 className="topics-heading">Key Architecture Concepts</h4>
-                  <div className="tag-list">
-                    {currentCourse.tags.map((tag) => (
-                      <span key={tag} className="tag">
-                        #{tag}
-                      </span>
+                    {hlsLevels.map((level) => (
+                      <option
+                        key={level.index}
+                        value={level.index}
+                      >
+                        {level.height
+                          ? `${level.height}p`
+                          : `${Math.round(level.bitrate / 1000)} kbps`}
+                      </option>
                     ))}
-                  </div>
-                </div>
-              </div>
+                  </select>
+                </label>
+              )}
+
+              <p
+                style={{
+                  fontSize: 13,
+                  marginTop: 8,
+                }}
+              >
+                {useHlsDemo
+                  ? 'Playing the locally generated HLS demo video.'
+                  : 'Playing the uploaded course MP4 from S3.'}
+              </p>
             </div>
 
-            {/* Right Column: Syllabus & Related Courses */}
-            <aside className="player-sidebar-column">
-              {/* Syllabus Playlist Card */}
-              <div className="sidebar-card">
-                <div className="sidebar-card-header">
-                  <h3 className="sidebar-card-title">Course Modules ({syllabusLessons.length})</h3>
-                  <span className="sidebar-meta">{currentCourse.lessonsCount} Total Lessons</span>
+            <div className="player-course-details">
+              <div className="player-meta-badges">
+                {course?.category && (
+                  <span className="category-badge">
+                    {course.category}
+                  </span>
+                )}
+
+                {course?.level && (
+                  <span className="badge badge-neutral">
+                    {course.level}
+                  </span>
+                )}
+
+                {course?.duration && (
+                  <span className="badge badge-neutral">
+                    {course.duration}
+                  </span>
+                )}
+
+                {course?.status && (
+                  <span className="badge badge-neutral">
+                    Status: {course.status}
+                  </span>
+                )}
+              </div>
+
+              <h1 className="player-course-title">
+                {course?.title || 'Course video'}
+              </h1>
+
+              <div className="player-instructor-card">
+                <div className="instructor-avatar large-avatar">
+                  {(course?.instructor || 'Instructor')
+                    .split(' ')
+                    .map((part) => part[0])
+                    .slice(0, 2)
+                    .join('')}
                 </div>
-                <div className="syllabus-list">
-                  {syllabusLessons.map((item) => (
-                    <div
-                      key={item.id}
-                      className={`syllabus-item ${item.active ? 'active-lesson' : ''}`}
-                    >
-                      <div className="lesson-play-icon">
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
-                          <path d="M8 5v14l11-7z" />
-                        </svg>
-                      </div>
-                      <div className="lesson-info">
-                        <span className="lesson-title">{item.title}</span>
-                        <span className="lesson-duration">{item.duration}</span>
-                      </div>
-                    </div>
-                  ))}
+
+                <div>
+                  <strong className="instructor-title-name">
+                    {course?.instructor || 'Instructor'}
+                  </strong>
+
+                  <p className="instructor-subtitle">
+                    {course?.instructorRole || 'Course Instructor'}
+                  </p>
                 </div>
               </div>
 
-              {/* Related Courses Card */}
-              <div className="sidebar-card">
-                <div className="sidebar-card-header">
-                  <h3 className="sidebar-card-title">More Sample Courses</h3>
-                </div>
-                <div className="related-courses-list">
-                  {relatedCourses.map((item) => (
-                    <div
-                      key={item.id}
-                      className="related-course-item"
-                      onClick={() => navigate(`/player/${item.id}`)}
-                      role="button"
-                      tabIndex={0}
-                    >
-                      <div className="related-badge">{item.category}</div>
-                      <h4 className="related-title">{item.title}</h4>
-                      <span className="related-meta">{item.duration} &bull; {item.instructor}</span>
+              <section className="course-overview-section">
+                <h3 className="section-title">Course Overview</h3>
+
+                <p className="overview-text">
+                  {course?.description || 'No description available.'}
+                </p>
+              </section>
+
+              {Array.isArray(course?.tags) &&
+                course.tags.length > 0 && (
+                  <section className="course-topics-section">
+                    <h4 className="topics-heading">Topics Covered</h4>
+
+                    <div className="tag-list">
+                      {course.tags.map((tag) => (
+                        <span key={tag} className="tag">
+                          #{tag}
+                        </span>
+                      ))}
                     </div>
-                  ))}
-                </div>
+                  </section>
+                )}
+            </div>
+          </section>
+
+          <aside className="player-sidebar-column">
+            <div className="sidebar-card">
+              <div className="sidebar-card-header">
+                <h3 className="sidebar-card-title">
+                  Course Information
+                </h3>
               </div>
-            </aside>
-          </div>
-        )}
+
+              <div style={{ padding: 16 }}>
+                <p>
+                  <strong>Instructor:</strong>{' '}
+                  {course?.instructor || 'Instructor'}
+                </p>
+
+                <p>
+                  <strong>Category:</strong>{' '}
+                  {course?.category || 'Uncategorized'}
+                </p>
+
+                <p>
+                  <strong>Duration:</strong>{' '}
+                  {course?.duration || 'Not specified'}
+                </p>
+
+                <p>
+                  <strong>Lessons:</strong>{' '}
+                  {course?.lessonsCount || 1}
+                </p>
+              </div>
+            </div>
+          </aside>
+        </div>
       </div>
-    </div>
+    </main>
   );
 }

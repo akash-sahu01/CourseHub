@@ -100,3 +100,23 @@ export const createVideoMetadata = async (videoPayload, userToken = null) => {
 
   return json;
 };
+
+export const fetchVideoPlaybackUrl = async (videoId) => {
+  const res = await fetch(
+    `${API_BASE_URL}/videos/${encodeURIComponent(videoId)}/playback-url`,
+    {
+      headers: { Accept: 'application/json' },
+    }
+  );
+
+  const json = await res.json();
+
+  if (!res.ok) {
+    throw new Error(
+      json.message || 'Failed to obtain video playback URL.'
+    );
+  }
+
+  return json.data.playbackUrl;
+};
+

@@ -9,8 +9,16 @@ import { validateVideoInput } from '../middleware/videoValidator.js';
 
 const router = Router();
 
+router.post(
+  '/upload-url',
+  requireAuth,
+  requireRole('Teacher'),
+  VideoController.getUploadUrl
+);
+
 // Public read endpoints for video catalog
 router.get('/', VideoController.getAllVideos);
+router.get('/:id/playback-url', VideoController.getPlaybackUrl);
 router.get('/:id', VideoController.getVideoById);
 
 // Teacher-protected write endpoint
